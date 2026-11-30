@@ -226,6 +226,7 @@ function startApiServer() {
 
 // ─── Otomatik güncelleme ──────────────────────────────────────────────────────
 const updateState = { status: "idle", version: null, percent: 0, error: null };
+let updateAttempts = 0;
 
 function pushUpdate() {
   if (win && !win.isDestroyed()) win.webContents.send("update-status", updateState);
@@ -254,20 +255,33 @@ function setupUpdater() {
     pushUpdate();
   });
   autoUpdater.on("update-downloaded", (info) => {
+    updateAttempts = 0;
     updateState.status = "ready";
     updateState.version = info.version;
     pushUpdate();
     showToast("Güncelleme hazır", `${info.version} — yeniden başlatınca kurulacak`);
   });
   autoUpdater.on("error", (err) => {
-    updateState.status = "error";
     updateState.error = String(err?.message ?? err);
+    // Kararsız bağlantıda otomatik yeniden dene (en fazla 4 kez)
+    if (updateAttempts < 4) {
+      updateAttempts++;
+      updateState.status = "downloading";
+      pushUpdate();
+      setTimeout(() => autoUpdater.checkForUpdates().catch(() => {}), 2500 * updateAttempts);
+      return;
+    }
+    updateState.status = "error";
     pushUpdate();
   });
 }
 
 ipcMain.handle("update:get", () => updateState);
-ipcMain.handle("update:check", () => autoUpdater.checkForUpdates().catch(() => updateState));
+ipcMain.handle("update:check", () => {
+  updateAttempts = 0;
+  updateState.error = null;
+  return autoUpdater.checkForUpdates().catch(() => updateState);
+});
 ipcMain.handle("update:install", () => autoUpdater.quitAndInstall());
 
 // ─── Ana pencere ──────────────────────────────────────────────────────────────
