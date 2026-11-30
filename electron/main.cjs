@@ -235,6 +235,8 @@ function pushUpdate() {
 function setupUpdater() {
   autoUpdater.autoDownload = true;
   autoUpdater.autoInstallOnAppQuit = true;
+  // Diferansiyel (blockmap) indirme kararsız hatlarda yarıda kopuyor; tam paket daha güvenli
+  autoUpdater.disableDifferentialDownload = true;
   autoUpdater.on("checking-for-update", () => {
     updateState.status = "checking";
     pushUpdate();
