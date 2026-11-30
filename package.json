@@ -45,7 +45,7 @@
     "publish": [
       {
         "provider": "github",
-        "owner": "REPLACE_OWNER",
+        "owner": "hantiir",
         "repo": "binance-grafik"
       }
     ]
