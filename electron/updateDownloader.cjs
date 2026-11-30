@@ -2,8 +2,9 @@
 
 /**
  * Dayanıklı güncelleme indiricisi.
- * - HTTP Range ile kaldığı yerden devam eder (kopan bağlantıda baştan indirmez)
- * - Yönlendirmeleri izler, sha512 doğrular, bozuksa yeniden dener
+ * Dosya 8 MB'lık aralıklarla indirilir, her aralık kaldığı bayttan devam eder,
+ * parçalar ayrı geçici dosyalara yazılır ve sonunda sırayla birleştirilir.
+ * Böylece konum kayması olmaz. sha512 ile bütünlük doğrulanır.
  */
 
 const fs = require("fs");
@@ -11,7 +12,10 @@ const path = require("path");
 const https = require("https");
 const crypto = require("crypto");
 
-const MAX_STALLED_RETRIES = 300;
+const CHUNK = 8 * 1024 * 1024;
+const MAX_TRIES = 240;
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function httpsGet(url, headers, redirects = 0) {
   return new Promise((resolve, reject) => {
@@ -40,60 +44,105 @@ const sha512 = (file) =>
       .on("end", () => resolve(hash.digest("base64")));
   });
 
-async function download(url, dest, size, sha512Base64, onProgress) {
-  fs.mkdirSync(path.dirname(dest), { recursive: true });
-  if (fs.existsSync(dest) && size && fs.statSync(dest).size > size) fs.rmSync(dest);
+/** Tek bir aralığı kaldığı bayttan devam ederek geçici dosyaya yazar */
+async function fetchChunk(url, partPath, start, end, onBytes) {
+  fs.rmSync(partPath, { force: true });
+  let pos = start;
+  let tries = 0;
 
-  let stalled = 0;
-  while (stalled <= MAX_STALLED_RETRIES) {
-    const have = fs.existsSync(dest) ? fs.statSync(dest).size : 0;
-    if (size && have >= size) break;
-
+  while (pos <= end) {
     try {
-      const res = await httpsGet(url, have > 0 ? { Range: `bytes=${have}-` } : {});
-      if (res.statusCode === 416) {
-        res.resume();
-        break;
+      const res = await httpsGet(url, { Range: `bytes=${pos}-${end}` });
+      if (res.statusCode === 200) {
+        // Aralık yok sayıldı: gelen tüm veriyi start'tan itibaren yaz
+        const handle = await fs.promises.open(partPath, "w");
+        let off = 0;
+        try {
+          for await (const chunk of res) {
+            if (chunk.length > end - start + 1 - off) break;
+            await handle.write(chunk, 0, chunk.length, off);
+            off += chunk.length;
+            pos = start + off;
+            onBytes(chunk.length);
+          }
+        } finally {
+          await handle.close();
+        }
+        if (pos > end) return;
+        continue;
       }
-      if (res.statusCode !== 200 && res.statusCode !== 206) {
+      if (res.statusCode !== 206) {
         res.resume();
         throw new Error(`HTTP ${res.statusCode}`);
       }
-      const append = res.statusCode === 206 && have > 0;
-      if (res.statusCode === 200 && have > 0) {
-        // Sunucu Range desteklemedi: baştan yaz
-        fs.rmSync(dest, { force: true });
-      }
-      const wsOut = fs.createWriteStream(dest, { flags: append ? "a" : "w" });
-      let total = have;
-      let ended = false;
-      await new Promise((resolve, reject) => {
-        res.on("data", (chunk) => {
-          total += chunk.length;
-          onProgress?.(size ? Math.min(100, Math.round((total / size) * 100)) : 0);
-        });
-        res.on("aborted", () => reject(new Error("aborted")));
-        res.on("error", reject);
-        wsOut.on("error", reject);
-        res.on("end", () => {
-          ended = true;
-          wsOut.end(() => (res.complete ? resolve() : reject(new Error("incomplete"))));
-        });
-        res.pipe(wsOut, { end: false });
-      });
-      if (ended) {
-        const finalSize = fs.existsSync(dest) ? fs.statSync(dest).size : 0;
-        if (size && finalSize >= size) break;
-        stalled = 0;
+      const handle = await fs.promises.open(partPath, "a");
+      try {
+        for await (const chunk of res) {
+          await handle.write(chunk);
+          pos += chunk.length;
+          onBytes(chunk.length);
+        }
+      } finally {
+        await handle.close();
       }
     } catch {
-      stalled++;
-      await new Promise((r) => setTimeout(r, Math.min(10000, 600 + stalled * 700)));
+      tries++;
+      if (tries > MAX_TRIES) throw new Error(`Aralık indirilemedi (${start}-${end})`);
+      await sleep(Math.min(8000, 400 + tries * 350));
     }
   }
+}
 
-  const finalSize = fs.existsSync(dest) ? fs.statSync(dest).size : 0;
-  if (size && finalSize < size) throw new Error(`Eksik indirme (${finalSize}/${size})`);
+async function download(url, dest, size, sha512Base64, onProgress) {
+  if (!size) throw new Error("Dosya boyutu bilinmiyor");
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  fs.rmSync(dest, { force: true });
+  const partsDir = `${dest}.parts`;
+  fs.rmSync(partsDir, { recursive: true, force: true });
+  fs.mkdirSync(partsDir, { recursive: true });
+
+  let done = 0;
+  const ranges = [];
+  for (let start = 0; start < size; start += CHUNK) {
+    ranges.push([start, Math.min(start + CHUNK, size) - 1]);
+  }
+
+  try {
+    for (let n = 0; n < ranges.length; n++) {
+      const [start, end] = ranges[n];
+      await fetchChunk(url, path.join(partsDir, `${String(n).padStart(4, "0")}.part`), start, end, (len) => {
+        done += len;
+        onProgress?.(Math.min(100, Math.round((done / size) * 100)));
+      });
+    }
+
+    await new Promise((resolve, reject) => {
+      const out = fs.createWriteStream(dest);
+      out.on("error", reject);
+      out.on("finish", resolve);
+      let i = 0;
+      const next = () => {
+        if (i >= ranges.length) {
+          out.end();
+          return;
+        }
+        const part = path.join(partsDir, `${String(i++).padStart(4, "0")}.part`);
+        const rs = fs.createReadStream(part);
+        rs.on("error", reject);
+        rs.on("end", next);
+        rs.pipe(out, { end: false });
+      };
+      next();
+    });
+  } finally {
+    fs.rmSync(partsDir, { recursive: true, force: true });
+  }
+
+  const finalSize = fs.statSync(dest).size;
+  if (finalSize !== size) {
+    fs.rmSync(dest, { force: true });
+    throw new Error(`Eksik dosya (${finalSize}/${size})`);
+  }
   if (sha512Base64) {
     const digest = await sha512(dest);
     if (digest !== sha512Base64) {
