@@ -13,6 +13,7 @@ const fs = require("fs");
 const http = require("http");
 const crypto = require("crypto");
 const { spawn } = require("child_process");
+const { download } = require("./updateDownloader.cjs");
 
 const isDev = !app.isPackaged;
 
@@ -226,65 +227,88 @@ function startApiServer() {
 
 // ─── Otomatik güncelleme ──────────────────────────────────────────────────────
 const updateState = { status: "idle", version: null, percent: 0, error: null };
-let updateAttempts = 0;
 
 function pushUpdate() {
   if (win && !win.isDestroyed()) win.webContents.send("update-status", updateState);
 }
 
 function setupUpdater() {
-  autoUpdater.autoDownload = true;
-  autoUpdater.autoInstallOnAppQuit = true;
-  // Diferansiyel (blockmap) indirme kararsız hatlarda yarıda kopuyor; tam paket daha güvenli
-  autoUpdater.disableDifferentialDownload = true;
+  // İndirmeyi kendi dayanıklı indiricimiz yapar (kaldığı yerden devam eder)
+  autoUpdater.autoDownload = false;
+  autoUpdater.autoInstallOnAppQuit = false;
   autoUpdater.on("checking-for-update", () => {
     updateState.status = "checking";
     pushUpdate();
   });
-  autoUpdater.on("update-available", (info) => {
+  autoUpdater.on("update-available", async (info) => {
     updateState.status = "available";
     updateState.version = info.version;
+    updateState.percent = 0;
     pushUpdate();
     showToast("Güncelleme bulundu", `${info.version} indiriliyor…`);
+    await startDownload(info);
   });
   autoUpdater.on("update-not-available", () => {
     updateState.status = "current";
     pushUpdate();
   });
-  autoUpdater.on("download-progress", (p) => {
-    updateState.status = "downloading";
-    updateState.percent = Math.round(p.percent);
-    pushUpdate();
-  });
   autoUpdater.on("update-downloaded", (info) => {
-    updateAttempts = 0;
     updateState.status = "ready";
     updateState.version = info.version;
     pushUpdate();
-    showToast("Güncelleme hazır", `${info.version} — yeniden başlatınca kurulacak`);
   });
   autoUpdater.on("error", (err) => {
     updateState.error = String(err?.message ?? err);
-    // Kararsız bağlantıda otomatik yeniden dene (en fazla 4 kez)
-    if (updateAttempts < 4) {
-      updateAttempts++;
-      updateState.status = "downloading";
-      pushUpdate();
-      setTimeout(() => autoUpdater.checkForUpdates().catch(() => {}), 2500 * updateAttempts);
-      return;
-    }
     updateState.status = "error";
     pushUpdate();
   });
 }
 
+let downloadedFile = null;
+
+async function startDownload(info) {
+  const file = info?.files?.[0];
+  if (!file) return;
+  const url = `https://github.com/hantiir/binance-grafik/releases/download/v${info.version}/${file.url}`;
+  const dest = path.join(app.getPath("userData"), "updates", `${info.version}-${file.url}`);
+  updateState.status = "downloading";
+  pushUpdate();
+  try {
+    await download(url, dest, file.size, file.sha512 ?? info.sha512, (percent) => {
+      if (percent !== updateState.percent) {
+        updateState.percent = percent;
+        pushUpdate();
+      }
+    });
+    downloadedFile = dest;
+    updateState.status = "ready";
+    updateState.percent = 100;
+    pushUpdate();
+    showToast("Güncelleme hazır", `${info.version} — yeniden başlatınca kurulacak`);
+  } catch (err) {
+    updateState.status = "error";
+    updateState.error = String(err?.message ?? err);
+    pushUpdate();
+  }
+}
+
 ipcMain.handle("update:get", () => updateState);
 ipcMain.handle("update:check", () => {
-  updateAttempts = 0;
   updateState.error = null;
   return autoUpdater.checkForUpdates().catch(() => updateState);
 });
-ipcMain.handle("update:install", () => autoUpdater.quitAndInstall());
+ipcMain.handle("update:install", () => {
+  if (!downloadedFile || !fs.existsSync(downloadedFile)) return false;
+  try {
+    const child = spawn(downloadedFile, ["/S"], { detached: true, stdio: "ignore" });
+    child.unref();
+    setTimeout(() => app.quit(), 1500);
+    return true;
+  } catch (err) {
+    updateState.error = String(err?.message ?? err);
+    return false;
+  }
+});
 
 // ─── Ana pencere ──────────────────────────────────────────────────────────────
 let win = null;

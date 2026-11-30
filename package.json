@@ -2,7 +2,7 @@
   "name": "binance-grafik",
   "productName": "Binance Grafik",
   "private": true,
-  "version": "1.0.5",
+  "version": "1.0.8",
   "type": "module",
   "main": "electron/main.cjs",
   "scripts": {
